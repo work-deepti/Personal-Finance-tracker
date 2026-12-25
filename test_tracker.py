@@ -222,6 +222,44 @@ class Setup(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("DATABASE_URL", response.json["error"])
 
+    def test_settings_added_by_vercel_are_used(self):
+        import app
+        url = "postgres://u:p%40x@db.example:6543/postgres?sslmode=require&supa=base-pooler.x"
+        with patch.dict(os.environ, {"POSTGRES_URL": url, "SUPABASE_ANON_KEY": "anon"}, clear=True):
+            self.assertEqual(app.database_url(), "postgres://u:p%40x@db.example:6543/postgres")
+            self.assertEqual(app.setting("SUPABASE_PUBLISHABLE_KEY"), "anon")
+
+    def test_origin_defaults_to_the_sites_own_address(self):
+        import app
+        with patch.dict(os.environ, {}, clear=True):
+            for origin, expected in (("https://tracker.example", True), ("https://other.example", False)):
+                with app.app.test_request_context("/signin", base_url="https://tracker.example", headers={"Origin": origin}):
+                    self.assertEqual(app.same_origin(), expected)
+
+    def test_tables_are_created_once_when_missing(self):
+        import app
+
+        class Connection:
+            ran = []
+
+            def execute(self, query):
+                self.ran.append(query)
+                return self
+
+            def fetchone(self):
+                return (None,)
+
+            def commit(self):
+                self.ran.append("commit")
+
+        with patch.object(app, "tables_ready", False), patch.object(app.psycopg, "connect", return_value=Connection()), \
+                patch.dict(os.environ, {"DATABASE_URL": "postgres://x/y"}):
+            app.database()
+            count = len(Connection.ran)
+            app.database()
+        self.assertIn("create schema if not exists tracker_private", Connection.ran[1])
+        self.assertEqual((Connection.ran[2], len(Connection.ran)), ("commit", count))
+
 
 if __name__ == "__main__":
     unittest.main()

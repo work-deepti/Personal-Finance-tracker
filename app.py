@@ -22,9 +22,26 @@ fields = {tracker.DB: "holdings", tracker.SNAP: "history", tracker.CACHE2Y: "cha
 tracker.MAX_FILE = 3 * 1024 * 1024
 
 
+# Names used when Supabase is added through Vercel's Marketplace.
+ALSO_KNOWN_AS = {"DATABASE_URL": "POSTGRES_URL", "SUPABASE_PUBLISHABLE_KEY": "SUPABASE_ANON_KEY"}
+tables_ready = False
+
+
+def database_url():
+    """The connection string without options meant for other clients, which Postgres would reject."""
+    return setting("DATABASE_URL").split("?", 1)[0]
+
+
 def database():
-    return psycopg.connect(setting("DATABASE_URL"), connect_timeout=5,
-                           sslmode="require", prepare_threshold=None)
+    global tables_ready
+    connection = psycopg.connect(database_url(), connect_timeout=5,
+                                 sslmode="require", prepare_threshold=None)
+    if not tables_ready:
+        if connection.execute("select to_regclass('tracker_private.sessions')").fetchone()[0] is None:
+            connection.execute((tracker.HERE / "schema.sql").read_text(encoding="utf-8"))
+        connection.commit()
+        tables_ready = True
+    return connection
 
 
 class Portfolio:
@@ -117,7 +134,8 @@ def current_user(connection):
 
 
 def same_origin():
-    return request.headers.get("Origin") == setting("APP_ORIGIN").rstrip("/")
+    expected = os.environ.get("APP_ORIGIN", "").strip().rstrip("/") or "https://" + request.host
+    return request.headers.get("Origin") == expected
 
 
 @app.after_request
@@ -139,7 +157,7 @@ class NotConfigured(Exception):
 
 
 def setting(name):
-    value = os.environ.get(name, "").strip()
+    value = (os.environ.get(name) or os.environ.get(ALSO_KNOWN_AS.get(name, ""), "")).strip()
     if not value:
         raise NotConfigured(name)
     return value
