@@ -5,7 +5,7 @@ function fdValue(h){const n=+h.freq||4,t=Math.max(0,(Math.min(Date.now(),new Dat
 function calc(h, unitPrice){let inv,cur=null;
  if(h.type==='fd'){inv=+h.principal;cur=fdValue(h)}
  else if(h.type==='manual'){inv=+(h.principal??h.value);cur=+(h.value??h.principal)}
- else{inv=h.currency&&h.currency!=='INR'&&!h.fx_buy?null:h.units*h.buy*(+h.fx_buy||1);cur=unitPrice==null?null:h.units*unitPrice}
+ else{inv=!h.fx_buy&&(h.type==='stock'?(h.currency?h.currency!=='INR':!/\.(NS|BO)$/i.test(h.symbol||'')):h.currency&&h.currency!=='INR')?null:h.units*h.buy*(+h.fx_buy||1);cur=unitPrice==null?null:h.units*unitPrice}
  return h.closed_date?{inv,out:+h.closed_value,closed:true}:{inv,cur}}
 function ann(h,inv,val){const d=dt(h);if(!d)return'';
  const end=h.closed_date?new Date(h.closed_date):h.type==='fd'?Math.min(Date.now(),new Date(h.maturity)):Date.now(),y=(end-new Date(d))/YR;
