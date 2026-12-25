@@ -5,6 +5,7 @@ import storage
 
 import base64, bisect, csv, datetime, hashlib, io, json, os, re, socket, struct, sys, threading, time, urllib.parse, urllib.request, uuid, webbrowser, zipfile
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -103,6 +104,14 @@ def metal_quote(kind):
     return result
 
 
+MINOR_UNITS = {"GBp": "GBP", "GBX": "GBP", "ZAc": "ZAR", "ILA": "ILS"}
+
+
+def quoted_currency(code):
+    """London, Johannesburg and Tel Aviv quote in hundredths of the currency."""
+    return (MINOR_UNITS[code], 100) if code in MINOR_UNITS else (code or "INR", 1)
+
+
 def price_info(kind, sym):
     """Return current unit price in INR and its original market currency."""
     if kind in METALS:
@@ -114,8 +123,8 @@ def price_info(kind, sym):
         return cache[key][1]
     q = urllib.parse.quote(sym, safe="")
     meta = fetch("https://query1.finance.yahoo.com/v8/finance/chart/" + q)["chart"]["result"][0]["meta"]
-    native = float(meta["regularMarketPrice"])
-    currency = meta.get("currency", "INR")
+    currency, per = quoted_currency(meta.get("currency"))
+    native = float(meta["regularMarketPrice"]) / per
     fx = fx_rate(currency)
     result = {"price": native * fx, "native_price": native, "currency": currency, "fx": fx, "quoted_at": meta.get("regularMarketTime")}
     cache[key] = (time.time(), result)
@@ -175,7 +184,7 @@ def fx_history(currency, range_name):
 
 def stock_closes_in_inr(result, range_name):
     closes = daily_closes(result)
-    currency = result["meta"].get("currency") or "INR"
+    currency, per = quoted_currency(result["meta"].get("currency"))
     if currency == "INR":
         return closes
     rates = fx_history(currency, range_name)
@@ -184,7 +193,7 @@ def stock_closes_in_inr(result, range_name):
     for day, close in closes.items():
         i = bisect.bisect_right(days, day) - 1
         if i >= 0 and (datetime.date.fromisoformat(day) - datetime.date.fromisoformat(days[i])).days <= 7:
-            converted[day] = close * rates[days[i]]
+            converted[day] = close / per * rates[days[i]]
     return converted
 
 
@@ -198,7 +207,7 @@ def hist_prices(kind, sym):
     if kind == "stock":
         r = fetch("https://query1.finance.yahoo.com/v8/finance/chart/" + q, range="2y", interval="1wk")
         res = r["chart"]["result"][0]
-        cache[("series-currency", sym)] = (time.time(), res["meta"].get("currency") or "INR")
+        cache[("series-currency", sym)] = (time.time(), quoted_currency(res["meta"].get("currency"))[0])
         out = stock_closes_in_inr(res, "2y")
     elif kind == "mf":
         r = fetch(f"https://api.mfapi.in/mf/{q}")          # full NAV history
@@ -275,7 +284,7 @@ def chart_series():
     start = today - datetime.timedelta(days=730)
     key = hashlib.sha256(json.dumps(holdings, sort_keys=True).encode()).hexdigest()
     cached = read(CACHE2Y, {})
-    if (cached.get("version") != 3 or cached.get("hash") != key
+    if (cached.get("version") != 4 or cached.get("hash") != key
             or cached.get("day") != today.isoformat() or time.time() - cached.get("t", 0) > 3600):
         positions = []
         dates = {start + datetime.timedelta(days=7 * i) for i in range(105)} | {today}
@@ -296,6 +305,10 @@ def chart_series():
                     if start <= opened <= today:
                         dates.add(opened)
                     if units:
+                        # published price histories are already adjusted for later bonuses and splits
+                        for trade in trades:
+                            if trade["side"] == "split" and trade["date"] > trade_day:
+                                units = grow(units, trade["ratio"])
                         positions.append(({**holding, "units": units}, opened, closed, basis, values))
                 continue
             opened = chart_date(holding.get("start" if kind == "fd" else "date"))
@@ -316,7 +329,7 @@ def chart_series():
                 invested = None if invested is None or cost is None else invested + cost
                 value = None if value is None or amount is None else value + amount
             points[day.isoformat()] = [invested, value]
-        cached = {"version": 3, "hash": key, "day": today.isoformat(), "t": time.time(),
+        cached = {"version": 4, "hash": key, "day": today.isoformat(), "t": time.time(),
                   "points": points, "estimated": estimated}
         write(CACHE2Y, cached)
     points = cached["points"]
@@ -391,7 +404,7 @@ def historical_value(holding, opened, day, values):
 
 # ---------------- import (xlsx / csv, stdlib only) ----------------
 
-NUMBER_FIELDS = ("units", "buy", "principal", "rate", "value", "closed_value", "fx_buy", "freq")
+NUMBER_FIELDS = ("units", "buy", "principal", "rate", "value", "closed_value", "fx_buy", "freq", "units0", "buy0")
 DATE_FIELDS = ("date", "start", "maturity", "closed_date")
 
 
@@ -467,13 +480,123 @@ def validate_holding(raw):
     start = rec.get("start") if typ == "fd" else rec.get("date")
     if start and rec.get("closed_date", start) < start:
         raise ValueError("Closed date precedes investment date")
+    settled = [day for day in raw.get("splits") or [] if chart_date(day)] if isinstance(raw.get("splits"), list) else []
+    if settled:
+        rec["splits"] = settled
     return rec
+
+
+# ---------------- bonus shares and splits ----------------
+# A holding lists the dates already settled in "splits"; a ledger holds them as entries of their own.
+
+def grow(units, ratio):
+    """Whole shares stay whole: companies pay cash for the leftover fraction."""
+    return float(math.floor(units * ratio + 1e-6)) if float(units).is_integer() else units * ratio
+
+
+def split_entry(date, ratio):
+    return {"side": "split", "date": date, "ratio": ratio, "units": 0, "price": 0, "fee": 0}
+
+
+def splits_since(symbol, date):
+    """Bonuses and splits after a purchase date, oldest first."""
+    key = ("splits", symbol, date)
+    if key in cache and time.time() - cache[key][0] < 86400:
+        return cache[key][1]
+    start = datetime.datetime.combine(datetime.date.fromisoformat(date), datetime.time.min, datetime.timezone.utc)
+    result = fetch("https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol, safe=""),
+                   period1=int(start.timestamp()), period2=int(time.time()), interval="1d",
+                   events="div,splits")["chart"]["result"][0]
+    found = []
+    for event in ((result.get("events") or {}).get("splits") or {}).values():
+        day = datetime.datetime.fromtimestamp(event["date"], datetime.timezone.utc).date().isoformat()
+        new, old = float(event["numerator"]), float(event["denominator"])
+        if new > 0 and old > 0 and new != old and day > date:
+            found.append({"date": day, "new": new, "old": old})
+    found.sort(key=lambda event: event["date"])
+    cache[key] = (time.time(), found)
+    return found
+
+
+def is_settled(date, settled, trades):
+    known = [*(settled or []), *(trade["date"] for trade in trades or [] if trade["side"] == "split")]
+    day = datetime.date.fromisoformat(date)
+    return any(abs((day - datetime.date.fromisoformat(other)).days) < 4 for other in known)
+
+
+def held_before(trades, date):
+    try:
+        return equity_state(ordered_trades([trade for trade in trades if trade["date"] < date]))[0]
+    except ValueError:
+        return 0
+
+
+def pending_split(holding):
+    """The oldest bonus or split not settled for this holding, and what it would change."""
+    if holding.get("type") != "stock" or holding.get("closed_date") or not holding.get("units"):
+        return None
+    trades = holding.get("transactions")
+    first = trades[0]["date"] if trades else holding.get("date")
+    if not chart_date(first):
+        return None
+    for event in splits_since(holding["symbol"], first):
+        day, ratio = event["date"], event["new"] / event["old"]
+        if is_settled(day, holding.get("splits"), trades) or (trades and not held_before(trades, day)):
+            continue
+        try:
+            after = (equity_state(ordered_trades([*trades, split_entry(day, ratio)]))[0] if trades
+                     else grow(holding["units"], ratio))
+        except ValueError:
+            continue
+        return {**event, "id": holding["id"], "name": holding["name"], "units": holding["units"], "next": after}
+    return None
+
+
+def pending_splits(db):
+    def look(holding):
+        try:
+            return pending_split(holding)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return None
+    with ThreadPoolExecutor(8) as pool:
+        return [event for event in pool.map(look, db) if event]
+
+
+def settle_split(db, holding, date, apply):
+    event = pending_split(holding)
+    if not event or event["date"] != date:
+        raise ValueError("This bonus or split has already been settled")
+    ratio = event["new"] / event["old"]
+    if apply and holding.get("transactions"):
+        return save_equity_ledger(db, holding, [*holding["transactions"], split_entry(date, ratio)], [holding["id"]])
+    updated = {**holding, "splits": [*holding.get("splits", []), date]}
+    if apply:
+        units = grow(holding["units"], ratio)
+        if not units:
+            raise ValueError("This would leave no shares. Check the number of shares first")
+        updated.update(units=units, buy=round(holding["units"] * holding["buy"] / units, 8),
+                       units0=holding.get("units0", holding["units"]), buy0=holding.get("buy0", holding["buy"]))
+    write(DB, [updated if row["id"] == holding["id"] else row for row in db], indent=1)
+    return updated
+
+
+def ordered_trades(trades):
+    """By date, bonuses first. Same-day trades keep their order unless that sells shares before buying them."""
+    result = sorted(trades, key=lambda trade: (trade["date"], trade["side"] != "split"))
+    try:
+        equity_state(result)
+    except ValueError:
+        result.sort(key=lambda trade: (trade["date"], {"split": 0, "buy": 1}.get(trade["side"], 2)))
+    return result
 
 
 def equity_state(trades):
     units = basis = realized = 0.0
     opened = None
     for trade in trades:
+        if trade["side"] == "split":
+            units = grow(units, trade["ratio"])
+            continue
         quantity = trade["units"]
         fee = trade["fee"]
         if trade["side"] == "buy":
@@ -483,7 +606,7 @@ def equity_state(trades):
             basis += quantity * trade["price"] + fee
         else:
             if not units or quantity > units + 1e-9:
-                raise ValueError("Sale exceeds the shares held on that date")
+                raise ValueError(f"The sale on {trade['date']} is for more shares than were held on that date")
             cost = basis * min(1, quantity / units)
             realized += quantity * trade["price"] - fee - cost
             units -= quantity
@@ -498,6 +621,8 @@ def equity_transactions(db, holding):
     lots = [row for row in db if row.get("type") == "stock" and not row.get("closed_date")
             and str(row.get("symbol", "")).upper() == holding["symbol"].upper()
             and str(row["id"]).startswith("sample") == sample]
+    if len({json.dumps(row.get("splits", [])) for row in lots}) > 1:
+        raise ValueError("Answer the bonus or split question for every entry of this share first")
     entries = []
     for row in lots:
         if "transactions" in row:
@@ -538,14 +663,18 @@ def save_equity_trade(db, holding, body):
 
 
 def save_equity_ledger(db, holding, trades, ids):
-    trades = sorted(trades, key=lambda trade: trade["date"])
-    balance, basis, realized, opened = equity_state(trades)
-    updated = {**holding, "transactions": trades, "units": balance,
-               "buy": basis / balance if balance else 0, "currency": "INR", "fx_buy": 1,
-               "date": opened, "realized": realized}
+    updated = with_ledger(holding, trades)
     write(DB, [updated if row["id"] == holding["id"] else row for row in db
                if row["id"] == holding["id"] or row["id"] not in ids], indent=1)
     return updated
+
+
+def with_ledger(holding, trades):
+    trades = ordered_trades(trades)
+    balance, basis, realized, opened = equity_state(trades)
+    return {**holding, "transactions": trades, "units": balance,
+            "buy": basis / balance if balance else 0, "currency": "INR", "fx_buy": 1,
+            "date": opened or trades[0]["date"], "realized": realized}
 
 
 def lot_key(rec):
@@ -646,14 +775,11 @@ def do_import(body, preview=False):
     for holding in db:
         try:
             keys.add(lot_key(validate_holding(holding)))
+            if holding.get("units0"):              # the entry as it was before a bonus
+                keys.add(lot_key({**validate_holding(holding), "units": holding["units0"], "buy": holding["buy0"]}))
         except ValueError:
             continue
 
-    def dval(v):
-        v = str(v).strip()
-        if re.fullmatch(r"\d{5}", v):          # Excel serial date -> ISO
-            return (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(v))).isoformat()
-        return v
     for rnum, r in enumerate(rows[1:], start=2):
         try:
             g = lambda k: (str(r[idx[k]]).strip() if idx[k] is not None and idx[k] < len(r) else "")
@@ -677,7 +803,9 @@ def do_import(body, preview=False):
                 rec["tax_class"] = g("tax_class").lower()
             for k in ("date", "start", "maturity", "closed_date"):
                 if g(k):
-                    rec[k] = dval(g(k))
+                    rec[k] = read_date(g(k))
+                    if not rec[k]:
+                        raise ValueError(f"'{g(k)}' is not a date this app can read (use day/month/year or YYYY-MM-DD)")
             for k in ("units", "buy", "principal", "rate", "value", "closed_value", "fx_buy"):
                 if g(k):
                     try:
@@ -707,20 +835,35 @@ def do_import(body, preview=False):
 
 
 
-def dhan_date(v):
-    v = str(v).strip().split(" ", 1)[0].split("T", 1)[0]
-    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", v)
-    if m:
-        return v
-    m = re.fullmatch(r"(\d{2})[-/](\d{2})[-/](\d{4})", v)     # DD-MM-YYYY or DD/MM/YYYY
-    if m:
-        return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
-    if re.fullmatch(r"\d{5}", v):                               # Excel serial date
-        return (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(v))).isoformat()
-    return None
+def read_date(v):
+    """2024-03-12, 12/03/2024 and 12-3-24 (day first), 12-Mar-2024 and Excel day numbers."""
+    v = str(v).strip()
+    if re.fullmatch(r"\d{5}(\.\d+)?", v):
+        return (datetime.date(1899, 12, 30) + datetime.timedelta(days=int(float(v)))).isoformat()
+    v = re.sub(r"[T\s]+\d{1,2}:\d{2}.*$", "", v)
+    year_first = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", v)
+    day_first = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})", v)
+    named = re.fullmatch(r"(\d{1,2})[-\s/]([A-Za-z]{3})[A-Za-z]*[-\s/,]+(\d{4}|\d{2})", v)
+    if year_first:
+        year, month, day = year_first.groups()
+    elif day_first:
+        day, month, year = day_first.groups()
+    elif named:
+        day, month, year = named.groups()
+        months = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+        if month.lower() not in months:
+            return None
+        month = months.index(month.lower()) + 1
+    else:
+        return None
+    try:
+        return datetime.date(int(year) + (2000 if len(year) == 2 else 0), int(month), int(day)).isoformat()
+    except ValueError:
+        return None
+
 
 def dhan_import(rows, preview=False):
-    """Import a Dhan tradebook CSV: consolidate equity trades into holdings."""
+    """Import a Dhan tradebook CSV: record equity trades in each share's ledger."""
     hdr = [str(c).strip().lower() for c in rows[0]]
 
     def col(*names):
@@ -760,13 +903,8 @@ def dhan_import(rows, preview=False):
         exch = g("exch").upper()
         tick = sym + (".NS" if exch == "NSE" and "." not in sym
                       else ".BO" if exch == "BSE" and "." not in sym else "")
-        date = dhan_date(g("dt"))
-        try:
-            date = datetime.date.fromisoformat(date or "").isoformat()
-        except ValueError:
-            ignored += 1
-            continue
-        if not sym:
+        date = read_date(g("dt"))
+        if not date or not sym:
             ignored += 1
             continue
         clock = g("time") or g("dt").split(" ", 1)[-1]
@@ -775,55 +913,99 @@ def dhan_import(rows, preview=False):
         except ValueError:
             clock = ""
         trades.setdefault(tick, []).append((date, clock, row_number, tt, qty, prc))
+    # A tradebook lists shares as traded, so bonuses and splits in between are added to the ledger.
+    def bonuses(item):
+        try:
+            events = splits_since(item[0], min(row[0] for row in item[1]))
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return item[0], []
+        return item[0], [event for event in events if event["new"] <= 50 and event["old"] <= 50]
+    with ThreadPoolExecutor(8) as pool:
+        events = dict(pool.map(bonuses, trades.items()))
+
+    def with_splits(tick, entries, settled=None):
+        for event in events[tick]:
+            if not is_settled(event["date"], settled, entries) and held_before(entries, event["date"]):
+                entries = [*entries, split_entry(event["date"], event["new"] / event["old"])]
+        return entries
+
     db = read(DB, [])
-    added, skipped, errors = [], [], []
-    existing = {str(h.get("symbol", "")).upper() for h in db
-                if h.get("type") == "stock" and not h.get("closed_date")
-                and not str(h.get("id", "")).startswith("sample")}
+    added, updated, skipped, errors = [], [], [], []
     for tick, rows_for_ticker in trades.items():
-        units, basis, opened = 0.0, 0.0, None
-        for date, _, _, side, qty, price in sorted(rows_for_ticker):
-            if side == "BUY":
-                if not units:
-                    opened = date
-                units += qty
-                basis += qty * price
-            elif not units or qty > units + 1e-9:
-                errors.append(f"{tick}: sales exceed known purchases on {date}; import a complete tradebook")
-                break
+        entries = ordered_trades([{"side": side.lower(), "date": date, "units": qty, "price": price, "fee": 0}
+                                  for date, _, _, side, qty, price in sorted(rows_for_ticker)])
+        mine = [h for h in db if h.get("type") == "stock" and str(h.get("symbol", "")).upper() == tick
+                and not str(h.get("id", "")).startswith("sample")]
+        held = [h for h in mine if not h.get("closed_date")]
+        ledger = next((h for h in held if h.get("transactions")), None)
+        if len(mine) > len(held):
+            skipped.append(f"{tick} (closed by hand; delete that entry to use its trades instead)")
+            continue
+        try:
+            if ledger:
+                if any(trade.get("opening") for trade in ledger["transactions"]):
+                    skipped.append(f"{tick} (ledger started by hand; add new trades under Transactions)")
+                    continue
+                # Only trades that are not in the ledger yet, so the same file can be imported again.
+                known = [trade_key(trade) for trade in ledger["transactions"]]
+                fresh = []
+                for entry in entries:
+                    if trade_key(entry) in known:
+                        known.remove(trade_key(entry))
+                    else:
+                        fresh.append(entry)
+                if not fresh:
+                    skipped.append(f"{tick} (nothing new)")
+                    continue
+                row = with_ledger(ledger, with_splits(tick, [*ledger["transactions"], *fresh], ledger.get("splits")))
             else:
-                basis *= max(0.0, units - qty) / units
-                units = max(0.0, units - qty)
-                if units < 1e-9:
-                    units, basis = 0.0, 0.0
+                # An earlier import saved only the total: replace it when these trades explain it.
+                totals = running_totals(entries) | running_totals(ordered_trades(with_splits(tick, entries)))
+                buys = {entry["date"] for entry in entries if entry["side"] == "buy"}
+                if any(round(h["units"], 6) not in totals or h.get("date") not in buys for h in held):
+                    skipped.append(f"{tick} (already in the tracker with different shares; delete that entry to use these trades)")
+                    continue
+                base = {k: v for k, v in held[0].items() if k not in ("splits", "units0", "buy0")} if held else {
+                    "id": uuid.uuid4().hex[:8], **validate_holding({"type": "stock", "name": tick, "symbol": tick,
+                                                                    "units": 1, "buy": 1})}
+                row = with_ledger(base, with_splits(tick, entries))
+        except ValueError as e:
+            errors.append(f"{tick}: {e}. Export the tradebook from your first purchase and import it again")
+            continue
+        if held:
+            others = {h["id"] for h in held if h["id"] != row["id"]}
+            db = [row if h.get("id") == row["id"] else h for h in db if h.get("id") not in others]
+            updated.append(tick)
         else:
-            if not units:
-                skipped.append(f"{tick} (fully sold)")
-                continue
-            if tick in existing:
-                skipped.append(f"{tick} (open holding already exists)")
-                continue
-            try:
-                rec = validate_holding({"type": "stock", "name": tick, "symbol": tick,
-                                        "units": units, "buy": round(basis / units, 8), "date": opened})
-            except ValueError as e:
-                errors.append(f"{tick}: {e}")
-                continue
-            rec["id"] = uuid.uuid4().hex[:8]
-            db.append(rec)
+            db.append(row)
             added.append(tick)
-    if added and not preview:
+    if (added or updated) and not preview:
         write(DB, db, indent=1)
     if ignored:
         errors.append(f"{ignored} unsupported or invalid trade rows ignored")
-    return {"added": len(added), "names": added, "skipped": skipped, "errors": errors, "format": "dhan"}
+    return {"added": len(added), "names": added, "updated": updated, "skipped": skipped, "errors": errors,
+            "format": "dhan"}
+
+
+def trade_key(trade):
+    return trade["side"], trade["date"], trade["units"], trade["price"]
+
+
+def running_totals(trades):
+    """Shares held at the end of each day."""
+    totals, units = {}, 0.0
+    for trade in trades:
+        units = (grow(units, trade["ratio"]) if trade["side"] == "split"
+                 else units + (trade["units"] if trade["side"] == "buy" else -trade["units"]))
+        totals[trade["date"]] = round(units, 6)
+    return set(totals.values())
 
 
 TEMPLATE_CSV = (
     "type,name,symbol,units,buy,currency,fx_buy,tax_class,date,principal,rate,start,maturity,freq,value\n"
-    "stock,Reliance Industries,RELIANCE.NS,10,2450,INR,1,,2024-03-12,,,,,,\n"
-    "stock,Apple Inc.,AAPL,5,190,USD,83,,2025-03-12,,,,,,\n"
-    "mf,Axis Bluechip Fund,120503,500,42.50,,,equity,2025-01-15,,,,,,\n"
+    "stock,Reliance Industries,RELIANCE.NS,10,1250,INR,1,,2025-02-10,,,,,,\n"
+    "stock,Apple Inc.,AAPL,5,216.98,USD,87.19,,2025-03-12,,,,,,\n"
+    "mf,Axis ELSS Tax Saver Fund,120503,500,100.64,,,equity,2025-01-15,,,,,,\n"
     "fd,My SBI FD,,,,,,,,200000,7.1,2025-04-01,2028-04-01,4,\n"
     "manual,Gold jewelry,,,,,,,2025-11-20,150000,,,,,180000\n")
 
@@ -838,9 +1020,9 @@ LEGACY_RELIANCE_SAMPLE = {
 "date": "2025-02-10"
 }
 RELIANCE_SAMPLE_TRADES = [
-    {"side": "buy", "date": "2025-02-10", "units": 10, "price": 2300, "fee": 0},
-    {"side": "buy", "date": "2025-09-12", "units": 5, "price": 2620, "fee": 50},
-    {"side": "sell", "date": "2026-03-20", "units": 3, "price": 2800, "fee": 25},
+    {"side": "buy", "date": "2025-02-10", "units": 10, "price": 1250, "fee": 0},
+    {"side": "buy", "date": "2025-02-18", "units": 5, "price": 1224.95, "fee": 50},
+    {"side": "sell", "date": "2026-12-23", "units": 3, "price": 1235, "fee": 25},
 ]
 
 
@@ -858,9 +1040,10 @@ reliance_sample(),
 "type": "stock",
 "name": "HDFC Bank",
 "symbol": "HDFCBANK.NS",
-"units": 25,
-"buy": 1640,
-"date": "2024-06-15"
+"units": 50,
+"buy": 797,
+"date": "2024-06-14",
+"splits": ["2025-08-26"]
 },
 {
 "id": "sample-aapl",
@@ -868,16 +1051,16 @@ reliance_sample(),
 "name": "Apple Inc.",
 "symbol": "AAPL",
 "units": 5,
-"buy": 190,
+"buy": 235.74,
 "date": "2025-03-05"
 },
 {
 "id": "sample-axis",
 "type": "mf",
-"name": "Axis Bluechip Fund",
+"name": "Axis ELSS Tax Saver Fund",
 "symbol": "120503",
-"units": 800,
-"buy": 38.5,
+"units": 270,
+"buy": 112.79,
 "date": "2024-09-20"
 },
 {
@@ -886,8 +1069,8 @@ reliance_sample(),
 "name": "Bitcoin",
 "symbol": "bitcoin",
 "units": 0.05,
-"buy": 5200000,
-"date": "2025-05-12"
+"buy": 7300000,
+"date": "2025-03-12"
 },
 {
 "id": "sample-fd1",
@@ -908,15 +1091,15 @@ reliance_sample(),
 "date": "2025-11-20"
 },
 {
-"id": "sample-tata",
+"id": "sample-infy",
 "type": "stock",
-"name": "Tata Motors",
-"symbol": "TATAMOTORS.NS",
+"name": "Infosys",
+"symbol": "INFY.NS",
 "units": 20,
-"buy": 780,
+"buy": 1506.8,
 "date": "2024-04-10",
-"closed_date": "2026-03-15",
-"closed_value": 22000
+"closed_date": "2026-03-16",
+"closed_value": 24988
 }
 ]
 
@@ -992,6 +1175,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, (HERE / "tracker.ico").read_bytes(), "image/x-icon")
         if u.path == "/api/holdings":
             return self.send(200, read(DB, []))
+        if u.path == "/api/splits":
+            return self.send(200, pending_splits(read(DB, [])))
         if u.path == "/api/history":
             return self.send(200, read(SNAP, {}))
         if u.path == "/api/chart":
@@ -1051,6 +1236,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(502, {"error": "Could not verify the equity currency. Edit the holding currency and retry."})
                 raise
             return self.send(200, updated)
+        if p == "/api/splits":
+            db = read(DB, [])
+            holding = next((row for row in db if row.get("id") == body.get("id")), None)
+            if not holding:
+                return self.send(404, {"error": "Holding not found"})
+            try:
+                return self.send(200, settle_split(db, holding, body.get("date"), bool(body.get("apply"))))
+            except urllib.error.URLError:
+                return self.send(502, {"error": "The price source did not answer. Try again in a moment."})
         if p == "/api/holdings":
             body = validate_holding(body)
             body["id"] = uuid.uuid4().hex[:8]
@@ -1113,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("original") != trades[index]:
             return self.send(409, {"error": "This transaction changed. Refresh the ledger and try again."})
         if delete:
+            if len(trades) == 1:
+                raise ValueError("This is the only transaction. Delete the investment instead")
             del trades[index]
         else:
             replacement = validated_trade(body)
@@ -1146,8 +1342,6 @@ class Handler(BaseHTTPRequestHandler):
         target = self.holding_target()
         if target:
             db, hid = target
-            if next(row for row in db if row["id"] == hid).get("transactions"):
-                raise ValueError("This equity has a transaction ledger")
             write(DB, [h for h in db if h.get("id") != hid], indent=1)
             self.send(200, {"ok": True})
 

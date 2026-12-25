@@ -23,7 +23,7 @@ tracker.MAX_FILE = 3 * 1024 * 1024
 
 
 def database():
-    return psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5,
+    return psycopg.connect(setting("DATABASE_URL"), connect_timeout=5,
                            sslmode="require", prepare_threshold=None)
 
 
@@ -117,7 +117,7 @@ def current_user(connection):
 
 
 def same_origin():
-    return request.headers.get("Origin") == os.environ["APP_ORIGIN"].rstrip("/")
+    return request.headers.get("Origin") == setting("APP_ORIGIN").rstrip("/")
 
 
 @app.after_request
@@ -134,6 +134,26 @@ def too_large(_):
     return jsonify(error="Request is too large. Import files must be 3 MB or smaller."), 413
 
 
+class NotConfigured(Exception):
+    pass
+
+
+def setting(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise NotConfigured(name)
+    return value
+
+
+@app.errorhandler(NotConfigured)
+def not_configured(error):
+    app.logger.error("Missing environment variable %s", error)
+    message = f"The tracker is not set up yet: {error} is missing in Vercel's environment variables (see README)."
+    if request.path.startswith("/api/") or request.method != "GET":
+        return jsonify(error=message), 503
+    return Response(message, status=503, content_type="text/plain; charset=utf-8")
+
+
 @app.errorhandler(psycopg.Error)
 def storage_error(_):
     app.logger.error("Portfolio database operation failed")
@@ -146,11 +166,11 @@ def signin_page():
 
 
 def verify_password(email, password):
-    base = os.environ["SUPABASE_URL"].rstrip("/")
+    base = setting("SUPABASE_URL").rstrip("/")
     auth_request = urllib.request.Request(
         base + "/auth/v1/token?grant_type=password",
         data=json.dumps({"email": email, "password": password}).encode(),
-        headers={"apikey": os.environ["SUPABASE_PUBLISHABLE_KEY"],
+        headers={"apikey": setting("SUPABASE_PUBLISHABLE_KEY"),
                  "Content-Type": "application/json"},
         method="POST",
     )
