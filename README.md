@@ -4,15 +4,14 @@ This project runs the full tracker with private, per-account holdings, equity tr
 
 ## Set up
 
+The tracker stores its data in Supabase and needs no secret settings in Vercel. `app.py` holds the project's URL and publishable key, which are public by design: the database only answers the functions in `schema.sql`, for a signed-in session.
+
 1. Import this repository into Vercel. Let Vercel detect Flask.
-2. In the Vercel project, open **Storage**, choose **Supabase**, create a database and connect it to this project. Vercel adds the database settings by itself.
-3. Redeploy. The tracker creates its private tables the first time it is opened.
-4. Open the database in Supabase. In **Authentication → Users**, create and confirm an email/password account. Then disable new user sign-ups in the Auth settings. Password resets can be handled there too.
-5. Open the site and sign in.
+2. In your Supabase project, run `schema.sql` in the SQL Editor.
+3. In **Authentication → Users**, add your email/password account with **Auto Confirm User** ticked. After that first account, the database refuses any other registration.
+4. Open the site and sign in.
 
-To use a Supabase project of your own instead, set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and `DATABASE_URL` (the **Transaction pooler** connection string, with special characters in the password URL-encoded) in Vercel's environment variables. `APP_ORIGIN` is optional: when it is set, requests are accepted only from that exact address.
-
-For a custom domain, update `APP_ORIGIN` if you set it. Keep the database connection string in Vercel's environment settings. If you deploy a preview, use a separate database project for testing.
+To use another Supabase project, set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in Vercel. `APP_ORIGIN` is optional: when it is set, changes are accepted only from that exact address.
 
 ## Existing Windows data
 

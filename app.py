@@ -1,15 +1,12 @@
 """Vercel application adapter for the desktop tracker's routes and business logic."""
 import contextvars
-import hashlib
 import json
 import os
 import secrets
 import urllib.error
 import urllib.request
 
-import psycopg
 from flask import Flask, Response, jsonify, redirect, request, send_from_directory
-from psycopg.types.json import Jsonb
 
 import tracker
 
@@ -22,51 +19,50 @@ fields = {tracker.DB: "holdings", tracker.SNAP: "history", tracker.CACHE2Y: "cha
 tracker.MAX_FILE = 3 * 1024 * 1024
 
 
-# Names used when Supabase is added through Vercel's Marketplace.
-ALSO_KNOWN_AS = {"DATABASE_URL": "POSTGRES_URL", "SUPABASE_PUBLISHABLE_KEY": "SUPABASE_ANON_KEY"}
-tables_ready = False
+# These two identify the project and are meant to be public. They give no access by themselves: the database
+# only answers the functions in schema.sql, for a signed-in session.
+SUPABASE_URL = os.environ.get("SUPABASE_URL") or "https://nqlyfhnsuhthbsjnlwde.supabase.co"
+SUPABASE_KEY = os.environ.get("SUPABASE_PUBLISHABLE_KEY") or "sb_publishable_XKMOYwhRD9KhSEPwZvf5gA_fOJHljuQ"
 
 
-def database_url():
-    """The connection string without options meant for other clients, which Postgres would reject."""
-    return setting("DATABASE_URL").split("?", 1)[0]
+class StorageError(Exception):
+    pass
 
 
-def database():
-    global tables_ready
-    connection = psycopg.connect(database_url(), connect_timeout=5,
-                                 sslmode="require", prepare_threshold=None)
-    if not tables_ready:
-        if connection.execute("select to_regclass('tracker_private.sessions')").fetchone()[0] is None:
-            connection.execute((tracker.HERE / "schema.sql").read_text(encoding="utf-8"))
-        connection.commit()
-        tables_ready = True
-    return connection
+def supabase(path, body, access_token=None):
+    headers = {"apikey": SUPABASE_KEY, "Content-Type": "application/json"}
+    if access_token:
+        headers["Authorization"] = "Bearer " + access_token
+    call = urllib.request.Request(SUPABASE_URL.rstrip("/") + path, data=json.dumps(body).encode(),
+                                  headers=headers, method="POST")
+    with urllib.request.urlopen(call, timeout=8) as response:
+        return json.loads(response.read() or b"null")
+
+
+def rpc(name, access_token=None, **arguments):
+    try:
+        return supabase("/rest/v1/rpc/" + name, arguments, access_token)
+    except (OSError, ValueError) as error:
+        raise StorageError(f"{name}: {error}") from error
+
+
+def load_portfolio():
+    """The signed-in account's data, or None."""
+    token = request.cookies.get(COOKIE, "")
+    if not 40 <= len(token) <= 100:
+        return None
+    return rpc("tracker_load", token=token)
 
 
 class Portfolio:
-    def __init__(self, connection, user, editing):
-        self.connection = connection
-        self.user = user
-        suffix = " for update" if editing else ""
-        if editing:
-            connection.execute(
-                "insert into tracker_private.portfolios (user_id) values (%s) on conflict do nothing",
-                (user,),
-            )
-        row = connection.execute(
-            "select holdings, history, chart_cache from tracker_private.portfolios where user_id = %s" + suffix,
-            (user,),
-        ).fetchone()
-        self.data = dict(zip(fields.values(), row or ([], {}, {})))
+    """One request's view of the data. Changes are kept until the request succeeds, then saved together."""
+    def __init__(self, data):
+        self.data = data
+        self.changes = {}
 
-    def write(self, field, value):
-        # field comes exclusively from the fixed mapping above.
-        self.connection.execute(
-            f"update tracker_private.portfolios set {field} = %s where user_id = %s",
-            (Jsonb(value), self.user),
-        )
-        self.data[field] = value
+    def save(self):
+        return not self.changes or rpc("tracker_save", token=request.cookies[COOKIE],
+                                       version=self.data["version"], changes=self.changes)
 
 
 def read(path, default):
@@ -75,13 +71,7 @@ def read(path, default):
 
 def write(path, data, indent=None):
     portfolio = store.get()
-    if path == tracker.CACHE2Y:
-        portfolio.connection.execute(
-            "update tracker_private.portfolios set chart_cache = %s where user_id = %s and holdings = %s",
-            (Jsonb(data), portfolio.user, Jsonb(portfolio.data["holdings"])),
-        )
-        return
-    portfolio.write(fields[path], data)
+    portfolio.data[fields[path]] = portfolio.changes[fields[path]] = data
 
 
 tracker.read = read
@@ -118,21 +108,6 @@ class WebHandler(tracker.Handler):
         return self.response
 
 
-def token_hash(token):
-    return hashlib.sha256(token.encode()).hexdigest()
-
-
-def current_user(connection):
-    token = request.cookies.get(COOKIE, "")
-    if not token or len(token) > 100:
-        return None
-    row = connection.execute(
-        "select user_id from tracker_private.sessions where token_hash = %s and expires_at > now()",
-        (token_hash(token),),
-    ).fetchone()
-    return row[0] if row else None
-
-
 def same_origin():
     expected = os.environ.get("APP_ORIGIN", "").strip().rstrip("/") or "https://" + request.host
     return request.headers.get("Origin") == expected
@@ -152,30 +127,10 @@ def too_large(_):
     return jsonify(error="Request is too large. Import files must be 3 MB or smaller."), 413
 
 
-class NotConfigured(Exception):
-    pass
-
-
-def setting(name):
-    value = (os.environ.get(name) or os.environ.get(ALSO_KNOWN_AS.get(name, ""), "")).strip()
-    if not value:
-        raise NotConfigured(name)
-    return value
-
-
-@app.errorhandler(NotConfigured)
-def not_configured(error):
-    app.logger.error("Missing environment variable %s", error)
-    message = f"The tracker is not set up yet: {error} is missing in Vercel's environment variables (see README)."
-    if request.path.startswith("/api/") or request.method != "GET":
-        return jsonify(error=message), 503
-    return Response(message, status=503, content_type="text/plain; charset=utf-8")
-
-
-@app.errorhandler(psycopg.Error)
-def storage_error(_):
-    app.logger.error("Portfolio database operation failed")
-    return jsonify(error="Portfolio storage is temporarily unavailable."), 503
+@app.errorhandler(StorageError)
+def storage_error(error):
+    app.logger.error("Portfolio storage failed: %s", error)
+    return jsonify(error="Portfolio storage is temporarily unavailable. Try again in a minute."), 503
 
 
 @app.get("/signin")
@@ -184,16 +139,8 @@ def signin_page():
 
 
 def verify_password(email, password):
-    base = setting("SUPABASE_URL").rstrip("/")
-    auth_request = urllib.request.Request(
-        base + "/auth/v1/token?grant_type=password",
-        data=json.dumps({"email": email, "password": password}).encode(),
-        headers={"apikey": setting("SUPABASE_PUBLISHABLE_KEY"),
-                 "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(auth_request, timeout=8) as response:
-        return json.load(response)["user"]["id"]
+    """Supabase checks the password and returns a short-lived access token."""
+    return supabase("/auth/v1/token?grant_type=password", {"email": email, "password": password})["access_token"]
 
 
 @app.post("/signin")
@@ -206,7 +153,7 @@ def signin():
     if not isinstance(email, str) or not isinstance(password, str) or not (0 < len(email) <= 254 and 0 < len(password) <= 1024):
         return jsonify(error="Enter your email address and password."), 400
     try:
-        user = verify_password(email.strip(), password)
+        access_token = verify_password(email.strip(), password)
     except urllib.error.HTTPError as error:
         if error.code == 429:
             return jsonify(error="Too many sign-in attempts. Try again later."), 429
@@ -216,17 +163,10 @@ def signin():
     except (OSError, ValueError, KeyError):
         return jsonify(error="Sign-in is temporarily unavailable."), 503
     token = secrets.token_urlsafe(32)
-    with database() as connection:
-        connection.execute("delete from tracker_private.sessions where expires_at <= now()")
-        previous = request.cookies.get(COOKIE)
-        if previous:
-            connection.execute("delete from tracker_private.sessions where token_hash = %s",
-                               (token_hash(previous),))
-        connection.execute(
-            "insert into tracker_private.sessions (token_hash, user_id, expires_at)"
-            " values (%s, %s, now() + %s * interval '1 second')",
-            (token_hash(token), user, SESSION_SECONDS),
-        )
+    previous = request.cookies.get(COOKIE)
+    if previous:
+        rpc("tracker_sign_out", token=previous)
+    rpc("tracker_sign_in", access_token, token=token)
     response = jsonify(ok=True)
     response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
                         secure=True, samesite="Lax", path="/")
@@ -239,9 +179,7 @@ def signout():
         return jsonify(error="Sign out from the tracker page."), 403
     token = request.cookies.get(COOKIE)
     if token:
-        with database() as connection:
-            connection.execute("delete from tracker_private.sessions where token_hash = %s",
-                               (token_hash(token),))
+        rpc("tracker_sign_out", token=token)
     response = jsonify(ok=True)
     response.delete_cookie(COOKIE, path="/", secure=True, httponly=True, samesite="Lax")
     return response
@@ -249,9 +187,8 @@ def signout():
 
 @app.get("/")
 def index():
-    with database() as connection:
-        if not current_user(connection):
-            return redirect("/signin")
+    if load_portfolio() is None:
+        return redirect("/signin")
     return send_from_directory(tracker.HERE, "index.html")
 
 
@@ -268,25 +205,31 @@ def api(route):
     editing = method != "GET"
     if editing and (not same_origin() or not request.is_json):
         return jsonify(error="Request must come from the tracker page."), 403
-    with database() as connection:
-        user = current_user(connection)
-        if not user:
+    path = request.path
+    if request.query_string:
+        path += "?" + request.query_string.decode("latin-1")
+    for _ in range(4):
+        data = load_portfolio()
+        if data is None:
             return jsonify(error="Sign in to continue."), 401
         if route == "quit":
             return jsonify(error="Use Sign out to leave the online tracker."), 404
-        path = request.path
-        if request.query_string:
-            path += "?" + request.query_string.decode("latin-1")
-        handler = WebHandler(path)
-        portfolio = Portfolio(connection, user, editing and route != "import/preview")
-        if not editing:
-            connection.commit()
+        handler, portfolio = WebHandler(path), Portfolio(data)
         context = store.set(portfolio)
         try:
             getattr(handler, "do_" + method)()
-            response = app.make_response(handler.response)
-            if response.status_code >= 400:
-                connection.rollback()
-            return response
         finally:
             store.reset(context)
+        response = app.make_response(handler.response)
+        if response.status_code >= 400:
+            return response
+        if not editing:              # reading only ever stores a chart cache, which may be skipped
+            try:
+                portfolio.save()
+            except StorageError:
+                pass
+            return response
+        if portfolio.save():
+            return response
+        # Another tab saved in between: run the request again on the new data.
+    return jsonify(error="The portfolio is being changed elsewhere. Try again."), 409
